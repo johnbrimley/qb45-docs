@@ -1,290 +1,221 @@
-# QuickBASIC 4.5 — 1-Dimensional Numeric Array Descriptor Structure
+# QuickBASIC 4.5 Array Descriptor Layout
 
-## Scope
+This document summarizes the experimentally derived structure of the QuickBASIC 4.5 array descriptor for:
 
-This document describes the internal descriptor structure passed to external
-assembly procedures when a one-dimensional numeric array is supplied as a
-parameter in QuickBASIC 4.5 (BC.EXE + LINK.EXE, standalone EXE, medium model).
-
-The structure described here has been experimentally validated for:
-
-* INTEGER (%) arrays
-* LONG (&) arrays
-* Non-zero lower bounds
-* BC.EXE standalone builds
-* QLB IDE execution
-* DOSBox and real hardware
-
-This document does **not** claim completeness for:
-
-* Multi-dimensional arrays
-* Dynamic arrays (REDIM)
+* Static numeric arrays
+* Dynamic numeric arrays
+* TYPE arrays
 * String arrays
-* User-defined types
+* Multi-dimensional arrays
 
-Only fields explicitly marked as confirmed should be relied upon.
-
----
-
-# 1. Parameter Passing Model
-
-When a 1-D numeric array is passed to an external procedure:
-
-```
-DECLARE SUB Foo (a%())
-CALL Foo(a%())
-```
-
-QuickBASIC pushes a single 16-bit value on the stack:
-
-```
-[bp+6] → offset (in DS) of array descriptor
-```
-
-This value is **not** a pointer to the element data.
-It is a near pointer (offset in DS) to a descriptor structure.
+All conclusions are based on direct memory inspection and behavioral validation.
 
 ---
 
-# 2. Confirmed Descriptor Fields
+# Descriptor Length
 
-Let:
+For an array with `n` dimensions:
+
+Descriptor size (in words):
 
 ```
-desc = DS:[bp+6]
+7 + (2 × n)
 ```
 
-The following fields are experimentally confirmed:
-
-| Offset | Size | Meaning              | Status    |
-| ------ | ---- | -------------------- | --------- |
-| +0     | WORD | Data offset          | Confirmed |
-| +2     | WORD | Data segment         | Confirmed |
-| +10    | WORD | Base offset          | Confirmed |
-| +12    | WORD | Element size (bytes) | Confirmed |
-| +14    | WORD | Element count        | Confirmed |
-| +16    | WORD | Lower bound          | Confirmed |
+Words beyond this range are not part of the descriptor.
 
 ---
 
-## 2.1 Data Pointer
+# Common Fields (All Array Types)
 
-The physical start of array data is:
+These fields appear in every descriptor format.
 
-```
-data_seg:data_off
-```
+| Word | Meaning                 |
+| ---- | ----------------------- |
+| 5    | Flags + dimension count |
+| 6    | Adjusted base offset    |
+| 7    | Element size (bytes)    |
+| 8+   | Dimension descriptors   |
 
-Where:
+## Flags (Word 5)
 
-```
-data_off = [desc+0]
-data_seg = [desc+2]
-```
+Low byte = number of dimensions
 
-Element memory is contiguous.
+High bits:
 
-Observed values:
+| Bit   | Meaning                    |
+| ----- | -------------------------- |
+| 4000h | Static numeric/TYPE array  |
+| 8000h | String array               |
+| 0100h | Dynamic numeric/TYPE array |
 
-* INTEGER (%) → element size = 2
-* LONG (&) → element size = 4
+Combinations observed:
 
-This was validated by direct far dereference and comparison with known values.
+| Array Type         | Word5 |
+| ------------------ | ----- |
+| Static numeric 1D  | 4001h |
+| Static numeric 2D  | 4002h |
+| Static string 1D   | 8001h |
+| Dynamic numeric 1D | 0101h |
+| Dynamic numeric 2D | 0102h |
 
----
-
-## 2.2 Element Size
-
-```
-elementSize = [desc+12]
-```
-
-Confirmed by switching array types and observing descriptor changes.
-
----
-
-## 2.3 Element Count
-
-```
-count = [desc+14]
-```
-
-Matches:
-
-```
-UBOUND(array) - LBOUND(array) + 1
-```
-
-Validated by resizing arrays and observing descriptor changes.
+Dynamic string arrays in QB45 use the static string descriptor format (see below).
 
 ---
 
-## 2.4 Lower Bound
+# Dimension Storage
+
+Dimensions are stored in reverse order (last dimension first).
+
+Per dimension:
 
 ```
-lbound = [desc+16]
+[element_count]
+[lower_bound]
 ```
 
-Validated by changing array lower bounds and observing descriptor updates.
+Example: `DIM a(3,3,3)`
+
+Stored as:
+
+```
+Dim3 count
+Dim3 lower
+Dim2 count
+Dim2 lower
+Dim1 count
+Dim1 lower
+```
+
+Element count = (upper − lower + 1)
 
 ---
 
-# 3. Derived Relationship: Base Offset
+# Adjusted Base Offset (Word 6)
 
-The descriptor contains a secondary offset:
-
-```
-base_off = [desc+10]
-```
-
-Experimentally observed relationship:
+The adjusted base allows direct indexing without subtracting the lower bound.
 
 ```
-base_off = data_off - (lbound * elementSize)
+adjusted_base = data_offset − (lower_bound × element_size)
 ```
 
-This enables QuickBASIC to compute logical element addresses as:
+Address computation (row-major order):
+
+For dimensions (i1, i2, ..., in):
 
 ```
-elementAddress = base_off + (index * elementSize)
+offset = base
+       + (i1 × stride1)
+       + (i2 × stride2)
+       + ...
 ```
 
-This behavior has been validated for:
+Last dimension varies fastest.
 
-* INTEGER arrays
-* LONG arrays
-* Zero and non-zero lower bounds
-
----
-
-# 4. Observed but Not Fully Decoded Fields
-
-The following descriptor fields exist but are not yet fully decoded:
-
-| Offset | Size | Observed Value       | Notes                             |
-| ------ | ---- | -------------------- | --------------------------------- |
-| +4     | WORD | 0                    | Unused in tested cases            |
-| +6     | WORD | 0                    | Unused in tested cases            |
-| +8     | WORD | 0x4001               | Likely flags / dimension encoding |
-| +18    | WORD | 10 (in tested cases) | Meaning unclear                   |
-
-Field +8 remained constant across:
-
-* Type changes
-* Bound changes
-
-It likely encodes dimension count and/or allocation flags, but this has not
-been conclusively decoded.
-
-Field +18 does not equal element count in all cases and is not yet understood.
-
-No assumptions should be made about these fields.
-
----
-
-# 5. Practical Assembly Usage
-
-For 1-D numeric arrays, only the following fields are required:
+Stride calculation (not stored in descriptor):
 
 ```
-data_off    = [desc+0]
-data_seg    = [desc+2]
-elementSize = [desc+12]
-count       = [desc+14]
-```
-
-Byte count for raw copy:
-
-```
-byteCount = count * elementSize
+S_last = element_size
+S_prev = (count_last × element_size)
+S_prev2 = (count_prev × count_last × element_size)
 ```
 
 ---
 
-# 6. Example: Type-Generic MemCopy
+# Static Numeric / TYPE Arrays
 
-This implementation copies any 1-D numeric array using only confirmed fields:
+Descriptor layout:
 
-```
-.MODEL medium
-.CODE
-PUBLIC MemCopy
+| Word | Meaning       |      |
+| ---- | ------------- | ---- |
+| 1    | Data offset   |      |
+| 2    | Data segment  |      |
+| 3    | 0             |      |
+| 4    | 0             |      |
+| 5    | 4000h         | dims |
+| 6    | Adjusted base |      |
+| 7    | Element size  |      |
+| 8+   | Dimensions    |      |
 
-MemCopy PROC FAR
-    push bp
-    mov  bp, sp
-
-    push ds
-    push es
-    push si
-    push di
-
-    ; [bp+6] = from descriptor
-    ; [bp+8] = to descriptor
-
-    mov  si, [bp+6]
-    mov  di, [bp+8]
-
-    ; compute byteCount
-    mov  cx, [si+14]      ; count
-    jcxz done
-
-    mov  ax, [si+12]      ; elementSize
-    mul  cx               ; AX = elementSize * count
-    mov  cx, ax
-
-    ; source pointer
-    mov  bx, si
-    mov  si, [bx+0]
-    mov  ax, [bx+2]
-    mov  ds, ax
-
-    ; destination pointer
-    mov  bx, di
-    mov  di, [bx+0]
-    mov  ax, [bx+2]
-    mov  es, ax
-
-    rep movsb
-
-done:
-    pop  di
-    pop  si
-    pop  es
-    pop  ds
-    pop  bp
-    retf 4
-MemCopy ENDP
-END
-```
-
-This implementation has been validated for:
-
-* INTEGER arrays
-* LONG arrays
-* Non-zero lower bounds
+Data pointer is direct and immediate.
 
 ---
 
-# 7. Limitations
+# Dynamic Numeric / TYPE Arrays
 
-This document does not define:
+Created via `$DYNAMIC` + `REDIM`.
 
-* Multi-dimensional descriptor layout
-* REDIM dynamic array behavior
-* String array element descriptors
-* Complete decoding of descriptor flags
+Descriptor layout:
 
-Further instrumentation is required for those cases.
+| Word | Meaning                       |      |
+| ---- | ----------------------------- | ---- |
+| 1    | 0                             |      |
+| 2    | Heap segment                  |      |
+| 3    | Heap block offset             |      |
+| 4    | Allocation generation counter |      |
+| 5    | 0100h                         | dims |
+| 6    | Adjusted base                 |      |
+| 7    | Element size                  |      |
+| 8+   | Dimensions                    |      |
+
+Data pointer is indirect via heap metadata.
+
+Words 2–4 change across REDIM operations.
 
 ---
 
-# 8. Summary
+# Static String Arrays
 
-For 1-D numeric arrays in QuickBASIC 4.5:
+String arrays are arrays of 4-byte string descriptors.
 
-* The stack receives a near pointer to a descriptor in DS.
-* The descriptor contains a FAR pointer to contiguous element data.
-* Element size, element count, and lower bound are explicitly stored.
-* A base offset enables non-zero indexing.
-* Only confirmed fields should be used in external assembly code.
+Descriptor layout:
+
+| Word | Meaning                          |      |
+| ---- | -------------------------------- | ---- |
+| 1    | Data offset                      |      |
+| 2    | Data segment                     |      |
+| 3    | 0                                |      |
+| 4    | Total byte size of array storage |      |
+| 5    | 8000h                            | dims |
+| 6    | Adjusted base                    |      |
+| 7    | 4 (string descriptor size)       |      |
+| 8+   | Dimensions                       |      |
+
+Total byte size = element_count_total × 4
+
+REDIM rebuilds this static format in-place.
+
+Dynamic string arrays in QB45 do not use the dynamic numeric heap descriptor format.
+
+---
+
+# COMMON Arrays
+
+`COMMON` affects storage placement but does not alter descriptor structure.
+
+Descriptor format remains identical to its static or dynamic variant.
+
+---
+
+# Confirmed Behaviors
+
+✔ Row-major memory layout
+✔ Last dimension varies fastest
+✔ Negative lower bounds correctly adjust base
+✔ Descriptor size rule holds for 1D, 2D, 3D
+✔ REDIM updates dynamic numeric heap metadata
+✔ String arrays always use 4-byte elements
+
+---
+
+# Areas for Further Testing
+
+The following areas may provide additional refinement:
+
+1. REDIM PRESERVE on dynamic numeric arrays
+2. COMMON + $DYNAMIC combinations
+3. Large model behavior (segment changes)
+4. Arrays of user-defined TYPE containing strings
+5. Interaction with far heap exhaustion
+
+At present, the descriptor system for QuickBASIC 4.5 arrays is structurally characterized across all major array classes.
